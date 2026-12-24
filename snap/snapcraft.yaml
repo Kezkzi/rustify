@@ -78,7 +78,7 @@ parts:
         "$CRAFT_PART_INSTALL/usr/share/applications/io.github.davidonchik.Rustify.desktop"
       install -Dm644 packaging/linux/io.github.davidonchik.Rustify.metainfo.xml \
         "$CRAFT_PART_INSTALL/usr/share/metainfo/io.github.davidonchik.Rustify.metainfo.xml"
-      install -Dm644 assets/rustify_logo.png \
+      install -Dm644 assets/rustify_logo_512.png \
         "$CRAFT_PART_INSTALL/usr/share/icons/hicolor/512x512/apps/io.github.davidonchik.Rustify.png"
       install -Dm644 LICENSE "$CRAFT_PART_INSTALL/usr/share/doc/rustify/LICENSE"
       if [ -f crates/rustify-core/src/playplay/data/NOTICE.md ]; then

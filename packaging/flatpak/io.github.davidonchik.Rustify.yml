@@ -31,7 +31,7 @@ modules:
       - install -Dm755 target/release/rustify-cli /app/bin/rustify-cli
       - install -Dm644 io.github.davidonchik.Rustify.desktop /app/share/applications/io.github.davidonchik.Rustify.desktop
       - install -Dm644 io.github.davidonchik.Rustify.metainfo.xml /app/share/metainfo/io.github.davidonchik.Rustify.metainfo.xml
-      - install -Dm644 assets/rustify_logo.png /app/share/icons/hicolor/512x512/apps/io.github.davidonchik.Rustify.png
+      - install -Dm644 assets/rustify_logo_512.png /app/share/icons/hicolor/512x512/apps/io.github.davidonchik.Rustify.png
       - install -Dm644 LICENSE /app/share/licenses/io.github.davidonchik.Rustify/LICENSE
       - install -Dm644 crates/rustify-core/src/playplay/data/NOTICE.md /app/share/licenses/io.github.davidonchik.Rustify/PLAYPLAY_NOTICE.md
     sources:
