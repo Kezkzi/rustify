@@ -19,7 +19,12 @@ const NOWHERE: &str = "http://127.0.0.1:0";
 /// error, and the connection is direct then.
 const MAX_URL: usize = 65_000;
 /// A mistyped address often never answers, and systems give up only after minutes.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest silence between two reads of a response body. This is a per-read
+/// deadline, not a total one: a slow but moving CDN download keeps going,
+/// a half-open connection (sleep/wake, NAT drop, stalled CDN) fails in
+/// bounded time instead of hanging the caller forever.
+const READ_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -101,7 +106,13 @@ impl ProxySettings {
 
     /// Starts an HTTP client with these settings instead of the current ones.
     pub fn client_builder(&self) -> reqwest::ClientBuilder {
-        let builder = reqwest::Client::builder();
+        // Every client in the app starts here, so the timeouts that keep a
+        // dead connection from hanging playback live here too. Callers add
+        // a total `timeout` for small JSON/token requests; streaming bodies
+        // rely on the per-read deadline alone.
+        let builder = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT);
         match self.mode {
             ProxyMode::Auto => return builder,
             ProxyMode::Off => return builder.no_proxy(),
@@ -109,7 +120,7 @@ impl ProxySettings {
         }
         let proxy = self.url().and_then(|url| reqwest::Proxy::all(url).ok());
         let proxy = proxy.unwrap_or_else(|| reqwest::Proxy::all(NOWHERE).expect("a valid address"));
-        let builder = builder.proxy(proxy).connect_timeout(CONNECT_TIMEOUT);
+        let builder = builder.proxy(proxy);
         if self.mode == ProxyMode::Socks4 {
             builder.dns_resolver(Arc::new(Ipv4Only))
         } else {

@@ -10,9 +10,12 @@ use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
+/// Total deadline for one token request. Refresh runs under the session
+/// mutex, so a hung request would block every token caller behind it.
+const TOKEN_TIMEOUT: Duration = Duration::from_secs(20);
 const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 
 /// Opaque Spotify access token (`BQ...`), kept out of logs/debug output.
@@ -186,6 +189,12 @@ async fn dpop_refresh(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| serde_json::to_string(&body).unwrap_or_default());
+        if status == 429 {
+            return Err(SpotifyError::RateLimited {
+                retry_after: crate::retry::retry_after(&headers),
+                body: format!("token refresh failed: {msg}"),
+            });
+        }
         return Err(SpotifyError::Status {
             status,
             body: format!("token refresh failed: {msg}"),
@@ -229,11 +238,13 @@ pub async fn refresh_plain(refresh_token: &str) -> Result<RefreshedToken, Spotif
     );
     let resp = client
         .post(TOKEN_URL)
+        .timeout(TOKEN_TIMEOUT)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(body)
         .send()
         .await?;
     let status = resp.status().as_u16();
+    let retry_after = crate::retry::retry_after(resp.headers());
     let bytes = resp.bytes().await?;
     let json = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
         json!({ "raw": String::from_utf8_lossy(&bytes).to_string() })
@@ -245,6 +256,12 @@ pub async fn refresh_plain(refresh_token: &str) -> Result<RefreshedToken, Spotif
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| String::from_utf8_lossy(&bytes).to_string());
+        if status == 429 {
+            return Err(SpotifyError::RateLimited {
+                retry_after,
+                body: format!("token refresh failed: {msg}"),
+            });
+        }
         return Err(SpotifyError::Status {
             status,
             body: format!("token refresh failed: {msg}"),
@@ -293,6 +310,16 @@ struct SessionState {
     nonce: String,
     /// Standard OAuth refresh token from the device login flow, when present.
     refresh_token: String,
+    /// Consecutive refresh failures, for exponential backoff.
+    refresh_failures: u32,
+    /// Unix milliseconds before which refresh fails fast with the cached
+    /// failure instead of sending another token request. Without this,
+    /// every caller queued on the session mutex retries serially and a
+    /// rate limit turns into a request storm.
+    refresh_blocked_until_ms: u64,
+    /// The last refresh failure, replayed while blocked.
+    refresh_failure_status: u16,
+    refresh_failure: String,
 }
 
 struct SessionInner {
@@ -351,6 +378,10 @@ impl AuthSession {
                     .as_ref()
                     .map(|s| s.refresh_token.clone())
                     .unwrap_or_default(),
+                refresh_failures: 0,
+                refresh_blocked_until_ms: 0,
+                refresh_failure_status: 0,
+                refresh_failure: String::new(),
             };
             return Ok(Self {
                 inner: Arc::new(SessionInner {
@@ -386,6 +417,10 @@ impl AuthSession {
                 expires_at_ms: stored.expires_at_ms,
                 nonce: String::new(),
                 refresh_token: stored.refresh_token,
+                refresh_failures: 0,
+                refresh_blocked_until_ms: 0,
+                refresh_failure_status: 0,
+                refresh_failure: String::new(),
             };
             let session = Self {
                 inner: Arc::new(SessionInner {
@@ -439,6 +474,10 @@ impl AuthSession {
                     expires_at_ms: 0,
                     nonce,
                     refresh_token: String::new(),
+                    refresh_failures: 0,
+                    refresh_blocked_until_ms: 0,
+                    refresh_failure_status: 0,
+                    refresh_failure: String::new(),
                 }),
             }),
         };
@@ -460,7 +499,57 @@ impl AuthSession {
         self.refresh_locked(&mut state).await
     }
 
+    /// Refresh with failure backoff: a failed refresh is negative-cached
+    /// with exponential backoff (honouring `Retry-After`), so callers queued
+    /// on the session mutex fail fast with the same error instead of each
+    /// sending their own token request into a rate limit.
     async fn refresh_locked(&self, state: &mut SessionState) -> Result<String, SpotifyError> {
+        let now = now_ms();
+        if state.refresh_failures > 0 && now < state.refresh_blocked_until_ms {
+            let wait = Duration::from_millis(state.refresh_blocked_until_ms - now);
+            return Err(if state.refresh_failure_status == 429 {
+                SpotifyError::RateLimited {
+                    retry_after: Some(wait),
+                    body: state.refresh_failure.clone(),
+                }
+            } else if state.refresh_failure_status != 0 {
+                SpotifyError::Status {
+                    status: state.refresh_failure_status,
+                    body: state.refresh_failure.clone(),
+                }
+            } else {
+                SpotifyError::Io(std::io::Error::other(state.refresh_failure.clone()))
+            });
+        }
+        match self.refresh_locked_inner(state).await {
+            Ok(token) => {
+                state.refresh_failures = 0;
+                state.refresh_blocked_until_ms = 0;
+                state.refresh_failure_status = 0;
+                state.refresh_failure.clear();
+                Ok(token)
+            }
+            Err(err) => {
+                let wait = crate::retry::backoff_delay(
+                    state.refresh_failures,
+                    err.retry_after(),
+                    crate::retry::jitter_ms(),
+                );
+                state.refresh_failures = state.refresh_failures.saturating_add(1);
+                state.refresh_blocked_until_ms =
+                    now_ms().saturating_add(wait.as_millis() as u64);
+                state.refresh_failure_status = err.status_code().unwrap_or(0);
+                state.refresh_failure = match &err {
+                    SpotifyError::Status { body, .. }
+                    | SpotifyError::RateLimited { body, .. } => body.clone(),
+                    other => other.to_string(),
+                };
+                Err(err)
+            }
+        }
+    }
+
+    async fn refresh_locked_inner(&self, state: &mut SessionState) -> Result<String, SpotifyError> {
         if let Some(cached) = self.inner.dbrts.clone() {
             // The official desktop app refreshes/rotates the DPoP session in
             // `dbrts`. Reload it before every refresh so an already running
@@ -524,7 +613,17 @@ impl AuthSession {
             return Ok(state.access_token.clone());
         }
         if self.inner.dbrts.is_some() || !state.refresh_token.is_empty() {
-            return self.refresh_locked(&mut state).await;
+            return match self.refresh_locked(&mut state).await {
+                Ok(token) => Ok(token),
+                // A token that is merely near expiry still works; do not
+                // fail playback because the early refresh was throttled.
+                Err(_) if !state.access_token.is_empty()
+                    && state.expires_at_ms > now_ms() =>
+                {
+                    Ok(state.access_token.clone())
+                }
+                Err(err) => Err(err),
+            };
         }
         if state.access_token.is_empty() {
             return Err(SpotifyError::MissingToken);
@@ -540,7 +639,17 @@ impl AuthSession {
             return Ok(state.access_token.clone());
         }
         if self.inner.dbrts.is_some() || !state.refresh_token.is_empty() {
-            return self.refresh_locked(&mut state).await;
+            return match self.refresh_locked(&mut state).await {
+                Ok(token) => Ok(token),
+                // A token that is merely near expiry still works; do not
+                // fail playback because the early refresh was throttled.
+                Err(_) if !state.access_token.is_empty()
+                    && state.expires_at_ms > now_ms() =>
+                {
+                    Ok(state.access_token.clone())
+                }
+                Err(err) => Err(err),
+            };
         }
         Ok(state.access_token.clone())
     }
@@ -567,6 +676,7 @@ async fn post_token(
         .build()?;
     let resp = client
         .post(TOKEN_URL)
+        .timeout(TOKEN_TIMEOUT)
         .header("DPoP", proof)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(body)

@@ -12,6 +12,7 @@ use protobuf::{Message, MessageField};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::watch;
 use tokio::time::timeout;
 use tokio_tungstenite::{
@@ -540,6 +541,10 @@ struct Client {
     session: AuthSession,
     http: reqwest::Client,
     sender: event_sender::Sender,
+    /// Seconds from the last 429's `Retry-After`, 0 when none was sent.
+    /// Shared by clones so the listen loop and the reconnect delay can
+    /// honour the wait the server asked for.
+    retry_after_secs: Arc<AtomicU64>,
 }
 
 struct Link {
@@ -582,6 +587,7 @@ impl Link {
                 session: session.clone(),
                 sender: event_sender::Sender::new(session, http.clone(), id),
                 http,
+                retry_after_secs: Arc::new(AtomicU64::new(0)),
             },
         })
     }
@@ -610,6 +616,22 @@ impl Link {
 }
 
 impl Client {
+    /// Records a 429's `Retry-After` and logs the wait to connect.log.
+    fn note_rate_limited(&self, headers: &reqwest::header::HeaderMap) {
+        let wait = rustify_core::retry::retry_after(headers).unwrap_or_default();
+        self.retry_after_secs
+            .store(wait.as_secs(), Ordering::Relaxed);
+        diagnostic("Rate limited", wait.as_secs());
+    }
+
+    /// The last `Retry-After` wait, if the server sent one.
+    fn retry_after(&self) -> Option<Duration> {
+        match self.retry_after_secs.load(Ordering::Relaxed) {
+            0 => None,
+            secs => Some(Duration::from_secs(secs)),
+        }
+    }
+
     async fn request(&self, method: reqwest::Method, path: &str, body: Vec<u8>) -> Result<Vec<u8>> {
         let token = self.session.token().await.map_err(|_| "Sign in again")?;
         let kind = match method.as_str() {
@@ -638,6 +660,9 @@ impl Client {
             })?;
         if !resp.status().is_success() {
             diagnostic(kind, resp.status().as_u16() as u64);
+            if resp.status().as_u16() == 429 {
+                self.note_rate_limited(resp.headers());
+            }
         }
         match resp.status().as_u16() {
             200..=299 => resp
@@ -708,6 +733,9 @@ impl Client {
                 "Command HTTP"
             };
             diagnostic(kind, status as u64);
+            if status == 429 {
+                self.note_rate_limited(resp.headers());
+            }
         }
         match status {
             200..=299 => resp
@@ -956,6 +984,7 @@ impl Receiver {
                         s.connected = false;
                         s.status = "Connecting…".into();
                     });
+                    let mut rate_delay = None;
                     let opened = tokio::select! {
                         biased;
                         _ = flag.changed() => break,
@@ -979,6 +1008,7 @@ impl Receiver {
                             if start.elapsed().as_secs() > 30 {
                                 delay = 1;
                             }
+                            rate_delay = link.client.retry_after();
                             result.err().unwrap_or("Disconnected")
                         }
                     };
@@ -989,7 +1019,14 @@ impl Receiver {
                         s.connected = false;
                         s.status = err.into();
                     });
-                    if matches!(err, "Rate limited" | "Connect access denied") {
+                    if err == "Rate limited" {
+                        // The wait Spotify asked for, with the historical
+                        // two minutes as the floor when it sent none.
+                        delay = rate_delay
+                            .map(|wait| wait.as_secs())
+                            .unwrap_or(120)
+                            .clamp(5, 600);
+                    } else if err == "Connect access denied" {
                         delay = 120;
                     }
                     diagnostic(err, delay);
@@ -1200,6 +1237,11 @@ impl Link {
         let mut ping = None::<Instant>;
         let mut last_state = None;
         let mut last_key = String::new();
+        // While set, state updates wait out a transient failure (429, 5xx,
+        // timeout) instead of tearing the link down; heartbeat and socket
+        // keep running, and the publisher stays dirty for the retry.
+        let mut state_backoff_until: Option<Instant> = None;
+        let mut state_failures = 0u32;
         let mut tracker = event_sender::PlayTracker::new();
         loop {
             let v = tokio::select! {
@@ -1221,16 +1263,45 @@ impl Link {
                     if let Some(report) = tracker.observe(&snapshot, Instant::now(), timestamp()) {
                         self.client.sender.report(report);
                     }
-                    if state.update(snapshot) {
-                        if state.request.put_state_reason.enum_value_or_default() == PutStateReason::BECAME_INACTIVE {
-                            self.client.request(reqwest::Method::PUT, &format!("devices/{}/inactive?notify=false",id), vec![]).await?;
+                    if state_backoff_until.is_some_and(|until| Instant::now() < until) {
+                        // Waiting out a transient state failure; the next
+                        // tick after the deadline retries the same update.
+                    } else if state.update(snapshot) {
+                        let put_result = if state.request.put_state_reason.enum_value_or_default() == PutStateReason::BECAME_INACTIVE {
+                            self.client.request(reqwest::Method::PUT, &format!("devices/{}/inactive?notify=false",id), vec![]).await.map(|_| None)
                         } else {
-                            let cluster = self.put(&state.request).await?;
-                            remote_active = publish_cluster(view, &cluster, &id, None);
-                            if state.observe(&cluster) {
-                                diagnostic("Handoff after state update", 0);
-                                player.send(PlayerCommand::SetPaused(true));
+                            self.put(&state.request).await.map(Some)
+                        };
+                        match put_result {
+                            Ok(cluster) => {
+                                state_failures = 0;
+                                state_backoff_until = None;
+                                if let Some(cluster) = cluster {
+                                    remote_active = publish_cluster(view, &cluster, &id, None);
+                                    if state.observe(&cluster) {
+                                        diagnostic("Handoff after state update", 0);
+                                        player.send(PlayerCommand::SetPaused(true));
+                                    }
+                                }
                             }
+                            Err(e) if matches!(e, "Rate limited" | "Connect request failed" | "State request timed out" | "Connect unavailable" | "Incomplete response" | "Refreshing session") => {
+                                // Transient: keep the dealer link, mark the
+                                // publisher dirty and retry after a backoff
+                                // that honours Retry-After. One 429 or 500
+                                // must not deregister the device.
+                                let wait = rustify_core::retry::backoff_delay(
+                                    state_failures,
+                                    (e == "Rate limited")
+                                        .then(|| self.client.retry_after())
+                                        .flatten(),
+                                    rustify_core::retry::jitter_ms(),
+                                );
+                                state_failures = state_failures.saturating_add(1);
+                                state_backoff_until = Some(Instant::now() + wait);
+                                state.mark_dirty();
+                                diagnostic("State retry in", wait.as_secs());
+                            }
+                            Err(e) => return Err(e),
                         }
                         last_check = Instant::now();
                         last_refresh = Instant::now();

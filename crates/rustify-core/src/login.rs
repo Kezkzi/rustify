@@ -18,6 +18,9 @@ mod keychain;
 const CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
 const DEVICE_AUTHORIZE_URL: &str = "https://accounts.spotify.com/oauth2/device/authorize";
 const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
+/// Total deadline for one login request, so pairing cannot hang forever on
+/// a dead connection.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub const DEFAULT_SCOPES: &str = "streaming playlist-read-private playlist-modify-private playlist-modify-public ugc-image-upload user-read-private user-read-email user-library-read user-follow-read user-follow-modify user-read-playback-state user-modify-playback-state app-remote-control";
 
@@ -240,6 +243,7 @@ pub async fn start_device_login(scope: &str) -> Result<DeviceCode, SpotifyError>
     );
     let resp = client
         .post(DEVICE_AUTHORIZE_URL)
+        .timeout(LOGIN_TIMEOUT)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(body)
         .send()
@@ -299,6 +303,7 @@ pub const SLOW_DOWN: Duration = Duration::from_secs(5);
 pub fn poll_retryable(err: &SpotifyError) -> bool {
     match err {
         SpotifyError::Http(_) => true,
+        SpotifyError::RateLimited { .. } => true,
         SpotifyError::Status { status, .. } => {
             matches!(status, 408 | 429) || (500..600).contains(status)
         }
@@ -318,6 +323,7 @@ pub async fn poll_device_token(device_code: &str) -> Result<DevicePoll, SpotifyE
     );
     let resp = client
         .post(TOKEN_URL)
+        .timeout(LOGIN_TIMEOUT)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(body)
         .send()
@@ -493,6 +499,7 @@ pub async fn fetch_current_username(access_token: &str) -> Option<String> {
         .ok()?;
     if let Ok(resp) = client
         .get("https://api.spotify.com/v1/me")
+        .timeout(LOGIN_TIMEOUT)
         .bearer_auth(access_token)
         .send()
         .await
@@ -509,6 +516,7 @@ pub async fn fetch_current_username(access_token: &str) -> Option<String> {
     }
     let resp = client
         .get("https://spclient.wg.spotify.com/playlist/v2/playlist/37i9dQZF1F5p3rmiWPIYgZ?format=json")
+        .timeout(LOGIN_TIMEOUT)
         .bearer_auth(access_token)
         .header("Accept", "application/json")
         .header("App-Platform", "Win32")

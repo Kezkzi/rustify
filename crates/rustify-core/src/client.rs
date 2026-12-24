@@ -1,5 +1,8 @@
 use crate::auth::AuthSession;
 use crate::error::SpotifyError;
+use crate::retry;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RANGE, USER_AGENT};
 use reqwest::Method;
 use serde_json::Value;
@@ -9,6 +12,38 @@ pub const SPOTIFY_DESKTOP_VERSION: &str = rustify_proto::DESKTOP_VERSION;
 pub const SPOTIFY_USER_AGENT: &str = SPOTIFY_UA;
 
 static ACCEPT_LANGUAGE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Total deadline for small authenticated requests (JSON, protobuf, license).
+/// Streaming CDN bodies do not get one; the client's per-read timeout covers
+/// a stalled stream without killing a slow but moving download.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest rate-limit wait served inline by retrying the same request.
+/// Longer waits fail fast and are negative-cached instead, so queued callers
+/// do not storm Spotify or park playback for minutes.
+const MAX_INLINE_RATE_WAIT: Duration = Duration::from_secs(10);
+/// Unix milliseconds until which authenticated requests fail fast with 429.
+/// Set when Spotify asks for a long wait; shared by every ApiClient because
+/// the limit is on the account, not on one client instance.
+static RATE_LIMITED_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The remaining negative-cache wait, when a long rate limit is active.
+fn rate_limit_remaining() -> Option<Duration> {
+    let until = RATE_LIMITED_UNTIL_MS.load(Ordering::Relaxed);
+    let now = now_ms();
+    (until > now).then(|| Duration::from_millis(until - now))
+}
+
+fn note_rate_limit(wait: Duration) {
+    let until = now_ms().saturating_add(wait.as_millis() as u64);
+    RATE_LIMITED_UNTIL_MS.fetch_max(until, Ordering::Relaxed);
+}
 
 /// Sets the `Accept-Language` sent to Spotify, so its labels come back in the UI's language.
 pub fn set_accept_language(value: Option<String>) {
@@ -71,18 +106,52 @@ impl ApiClient {
     where
         F: Fn(&str) -> reqwest::RequestBuilder,
     {
-        let token = self.bearer().await?;
-        let resp = build(&token).send().await?;
-        if resp.status().as_u16() == 401 {
-            if let Some(session) = &self.session {
-                if let Ok(new_token) = session.refresh_after_unauthorized(&token).await {
-                    if new_token != token {
-                        return Ok(build(&new_token).send().await?);
+        // A long rate limit is already known: fail fast instead of adding
+        // another request to the pile Spotify is throttling.
+        if let Some(wait) = rate_limit_remaining() {
+            return Err(SpotifyError::RateLimited {
+                retry_after: Some(wait),
+                body: "rate-limited; waiting before the next request".into(),
+            });
+        }
+        let mut token = self.bearer().await?;
+        let mut refreshed = false;
+        let mut rate_retries = 0u32;
+        loop {
+            let resp = build(&token).send().await?;
+            match resp.status().as_u16() {
+                401 if !refreshed => {
+                    refreshed = true;
+                    if let Some(session) = &self.session {
+                        if let Ok(new_token) = session.refresh_after_unauthorized(&token).await {
+                            if new_token != token {
+                                token = new_token;
+                                continue;
+                            }
+                        }
                     }
+                    return Ok(resp);
                 }
+                429 => {
+                    let wait = retry::backoff_delay(
+                        rate_retries,
+                        retry::retry_after(resp.headers()),
+                        retry::jitter_ms(),
+                    );
+                    if wait <= MAX_INLINE_RATE_WAIT && rate_retries < 2 {
+                        rate_retries += 1;
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                    // Too long to sit out inline: remember it so the next
+                    // callers fail fast, and let the caller decode this
+                    // response into a RateLimited error with the same wait.
+                    note_rate_limit(wait);
+                    return Ok(resp);
+                }
+                _ => return Ok(resp),
             }
         }
-        Ok(resp)
     }
 
     /// Forces a fresh access token from the backing session. Used when a
@@ -100,6 +169,7 @@ impl ApiClient {
             .send_auth(|token| {
                 let mut req = self.http
                     .get(url)
+                    .timeout(REQUEST_TIMEOUT)
                     .header(AUTHORIZATION, format!("Bearer {token}"))
                     .header(ACCEPT, "application/json")
                     .header(USER_AGENT, SPOTIFY_UA)
@@ -123,6 +193,7 @@ impl ApiClient {
             .send_auth(|token| {
                 let mut req = self.http
                     .get(url)
+                    .timeout(REQUEST_TIMEOUT)
                     .header(AUTHORIZATION, format!("Bearer {token}"))
                     .header(USER_AGENT, SPOTIFY_UA)
                     .header("App-Platform", "Win32")
@@ -141,6 +212,7 @@ impl ApiClient {
             .send_auth(|token| {
                 let mut req = self.http
                     .request(Method::POST, url)
+                    .timeout(REQUEST_TIMEOUT)
                     .header(AUTHORIZATION, format!("Bearer {token}"))
                     .header(ACCEPT, "application/json")
                     .header(CONTENT_TYPE, "application/json")
@@ -173,6 +245,7 @@ impl ApiClient {
                 let mut req = self
                     .http
                     .request(Method::POST, url)
+                    .timeout(REQUEST_TIMEOUT)
                     .header(AUTHORIZATION, format!("Bearer {token}"));
                 for (k, v) in headers {
                     req = req.header(*k, *v);
@@ -221,7 +294,11 @@ impl ApiClient {
             .await?;
         let status = resp.status().as_u16();
         if !resp.status().is_success() {
+            let retry_after = retry::retry_after(resp.headers());
             let body = resp.text().await.unwrap_or_default();
+            if status == 429 {
+                return Err(SpotifyError::RateLimited { retry_after, body });
+            }
             return Err(SpotifyError::Status { status, body });
         }
         if offset > 0 && status != 206 {
@@ -248,9 +325,13 @@ async fn decode_json(resp: reqwest::Response) -> Result<Value, SpotifyError> {
 
 async fn decode_bytes(resp: reqwest::Response) -> Result<Vec<u8>, SpotifyError> {
     let status = resp.status().as_u16();
+    let retry_after = retry::retry_after(resp.headers());
     let bytes = resp.bytes().await?;
     if !(200..300).contains(&status) {
         let body = String::from_utf8_lossy(&bytes).to_string();
+        if status == 429 {
+            return Err(SpotifyError::RateLimited { retry_after, body });
+        }
         return Err(SpotifyError::Status { status, body });
     }
     Ok(bytes.to_vec())

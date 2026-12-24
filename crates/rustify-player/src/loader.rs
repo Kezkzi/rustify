@@ -228,6 +228,12 @@ impl Loader {
         if let Some(task) = load.task.lock().unwrap_or_else(|e| e.into_inner()).take() {
             task.abort();
         }
+        // Wake decoder threads blocked on the growing buffer: aborting the
+        // download task alone leaves them parked waiting for bytes that
+        // will never arrive.
+        if let Progress::Ready(_, audio) = &*load.progress() {
+            audio.cancel();
+        }
         if matches!(&*load.progress(), Progress::Waiting) {
             load.set(Progress::Failed(None));
         }

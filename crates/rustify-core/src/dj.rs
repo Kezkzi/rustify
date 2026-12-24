@@ -183,7 +183,7 @@ fn failed(e: SpotifyError) -> &'static str {
         SpotifyError::Status {
             status: 403 | 404, ..
         } => UNAVAILABLE,
-        SpotifyError::Status { status: 429, .. } => "Spotify is busy. Try again in a minute.",
+        SpotifyError::RateLimited { .. } | SpotifyError::Status { status: 429, .. } => "Spotify is busy. Try again in a minute.",
         _ => "Couldn’t reach Spotify DJ. Try again.",
     }
 }

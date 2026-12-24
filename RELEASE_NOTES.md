@@ -1,3 +1,22 @@
+# Rustify 0.1.9 (Kezkzi fork)
+
+Fork build on top of upstream 0.1.8 (MIT, Davidonchik/rustify) with
+connection and playback reliability fixes:
+
+- HTTP timeouts everywhere: 10 s connect and 20 s per-read deadlines on
+  every client, total deadlines for token/JSON requests. A half-open
+  connection can no longer hang playback or token refresh forever.
+- 429 handling: `Retry-After` is parsed and honoured, retries back off
+  exponentially with jitter, long rate limits fail fast from a negative
+  cache instead of storming, and a rate-limited Connect state update
+  retries in place instead of deregistering the device.
+- Stall watchdog: playing with a frozen position shows buffering after
+  2 s and reopens the stream at the same position after 6 s, then
+  auto-skips, all capped. Track loads time out after 45 s instead of
+  spinning forever, and a mid-track stream error retries before skipping.
+- CDN downloads resume with backoff and detect truncated bodies;
+  cancelled downloads wake blocked decoder threads.
+
 # Rustify 0.1.8
 
 ## What’s new

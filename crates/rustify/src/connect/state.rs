@@ -177,6 +177,12 @@ impl Publisher {
         self.dirty = true;
     }
 
+    /// The last state update did not reach Spotify; send it again on the
+    /// next tick instead of waiting for the player state to change.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
     pub fn activate(&mut self) {
         self.yielding = false;
         self.activating = true;

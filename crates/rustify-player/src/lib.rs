@@ -19,6 +19,55 @@ use rustify_core::{ApiClient, AudioCache, AuthSession, SpClient, SpotifyError};
 /// stopping with the last error.
 const MAX_AUTO_SKIPS: u8 = 8;
 
+/// Stall watchdog: position frozen this long while playing shows buffering,
+/// and this long triggers a reopen of the stream. The engine ticks every
+/// 25 ms, so both are far above tick or position-reporting granularity.
+const STALL_BUFFERING_AFTER: Duration = Duration::from_secs(2);
+const STALL_RECOVER_AFTER: Duration = Duration::from_secs(6);
+/// Longest a track load may take to become playable before it is treated as
+/// a failed download instead of a spinner that never ends. Commands stay
+/// responsive throughout; this only bounds the wait itself.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(45);
+/// Stream failures (stalls, broken downloads, decode errors) inside this
+/// window share one budget: retry the track twice, then auto-skip, and stop
+/// after MAX_AUTO_SKIPS failures so a dead network cannot skip the queue.
+const STREAM_FAILURE_WINDOW: Duration = Duration::from_secs(300);
+const MAX_STREAM_RETRIES: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StallAction {
+    None,
+    /// Show buffering; playback may still recover on its own.
+    Buffering,
+    /// Reopen the stream at the frozen position.
+    Recover,
+}
+
+/// Pure watchdog decision, kept apart from the engine loop for testing.
+/// `frozen_for` is how long the position has not moved. Paused, loading,
+/// mixing (blend handover) and not-yet-advanced playback never count: a
+/// track that has not started moving yet is buffering by definition, and
+/// the load deadline covers it.
+fn stall_action(
+    playing: bool,
+    paused: bool,
+    loading: bool,
+    mixing: bool,
+    advanced: bool,
+    frozen_for: Duration,
+) -> StallAction {
+    if !playing || paused || loading || mixing || !advanced {
+        return StallAction::None;
+    }
+    if frozen_for >= STALL_RECOVER_AFTER {
+        StallAction::Recover
+    } else if frozen_for >= STALL_BUFFERING_AFTER {
+        StallAction::Buffering
+    } else {
+        StallAction::None
+    }
+}
+
 /// How long before a blend the next song is fetched, and how long before its decoder starts.
 const BLEND_FETCH_MS: u64 = 20_000;
 const BLEND_OPEN_MS: u64 = 8_000;
@@ -1097,6 +1146,8 @@ struct Engine {
     auto_skips: u8,
     dj_levels: Vec<f32>,
     device_losses: Vec<Instant>,
+    /// Recent stream failures, for the retry/skip budget.
+    stream_failures: Vec<Instant>,
     coming: Option<ComingSong>,
     bypassed_from: Option<String>,
     preview: Option<preview::Preview>,
@@ -1138,6 +1189,7 @@ impl Engine {
             auto_skips: 0,
             dj_levels: Vec::new(),
             device_losses: Vec::new(),
+            stream_failures: Vec::new(),
             coming: None,
             bypassed_from: None,
             preview: None,
@@ -1486,6 +1538,7 @@ impl Engine {
         &mut self,
         load: &Load,
     ) -> Option<Result<Loaded, SpotifyError>> {
+        let started = Instant::now();
         loop {
             if self.drain_during_load() {
                 return None;
@@ -1493,7 +1546,62 @@ impl Engine {
             if let Some(res) = load.wait(Duration::from_millis(15)) {
                 return Some(res);
             }
+            if started.elapsed() >= LOAD_TIMEOUT {
+                // Bounded wait: cancel the download so its readers wake,
+                // and report a timeout the caller can retry or skip past
+                // instead of loading forever.
+                self.release_load(None);
+                return Some(Err(SpotifyError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "track download timed out",
+                ))));
+            }
         }
+    }
+
+    /// Records a stream failure and returns how many there have been inside
+    /// the shared retry/skip window, including this one.
+    fn note_stream_failure(&mut self) -> usize {
+        self.stream_failures
+            .retain(|at| at.elapsed() < STREAM_FAILURE_WINDOW);
+        self.stream_failures.push(Instant::now());
+        self.stream_failures.len()
+    }
+
+    /// After a stall or broken stream: reopen the same track at `pos` while
+    /// the retry budget lasts, then auto-skip (capped), else fail with
+    /// `message` and keep `pos` for a manual resume. Returns with a pending
+    /// track queued or the failure published; the caller returns either way.
+    fn recover_stream(&mut self, pos: u64, message: String) {
+        let failures = self.note_stream_failure();
+        if failures <= MAX_STREAM_RETRIES {
+            if let Some(track) = self.state.now_playing.clone() {
+                self.pending_seek = Some(pos);
+                self.pending_paused = false;
+                self.pending = Some(track);
+                self.pending_auto = false;
+                self.release_load(None);
+                self.state.audio_loading = true;
+                self.state.playing = false;
+                self.publish();
+                self.fade_player();
+                return;
+            }
+        }
+        if failures <= MAX_AUTO_SKIPS as usize && self.queue.auto_advance {
+            if let Some(next) = self.queue.next_track(true) {
+                self.sync_queue_state();
+                self.pending = Some(next);
+                self.pending_seek = None;
+                self.pending_auto = true;
+                self.release_load(None);
+                self.player = None;
+                return;
+            }
+        }
+        self.fail(message);
+        // Pressing play continues from here.
+        self.pending_seek = Some(pos);
     }
 
     /// Picks the track after one that cannot be played. Only for tracks the
@@ -1772,9 +1880,15 @@ impl Engine {
             match opened {
                 Some(Ok((format, decoder))) => self.play_stream(track, format, decoder),
                 Some(Err(e)) => {
-                    // A license-restricted track must not halt auto-advance:
-                    // skip it and try the following queue/autoplay entry.
-                    if license_restricted(&e) {
+                    // A license-restricted, timed-out or rate-limited track
+                    // must not halt auto-advance: skip it and try the
+                    // following queue/autoplay entry. A track the user
+                    // picked still reports its error.
+                    let skippable = license_restricted(&e)
+                        || e.is_rate_limited()
+                        || matches!(&e, SpotifyError::Io(io)
+                            if io.kind() == std::io::ErrorKind::TimedOut);
+                    if skippable {
                         if let Some(next) = self.skip_broken(auto) {
                             track = next;
                             continue 'load;
@@ -2288,6 +2402,13 @@ impl Engine {
 
     fn run_active(&mut self, mut duration_ms: u64) {
         let mut warmed = false;
+        // Stall watchdog state: last seen position and when it last moved.
+        // `advanced` arms the watchdog only after playback demonstrably
+        // moved, so start-of-track buffering and seeks cannot trip it.
+        let mut stall_pos: Option<u64> = None;
+        let mut stall_since = Instant::now();
+        let mut stall_advanced = false;
+        let mut stall_buffering = false;
         loop {
             // Drain pending commands.
             loop {
@@ -2467,6 +2588,8 @@ impl Engine {
                 return;
             }
             if self.preview_tick() && self.preview.as_ref().is_some_and(|p| p.running) {
+                // The preview holds the main output; that is not a stall.
+                stall_since = Instant::now();
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
@@ -2483,6 +2606,8 @@ impl Engine {
                     .as_ref()
                     .map_or(duration_ms, |t| if t.duration_ms > 0 { t.duration_ms } else { self.player.as_ref().map_or(duration_ms, |p| p.total_ms()) });
                 warmed = false;
+                stall_pos = None;
+                stall_advanced = false;
                 pos = self.state.position_ms;
             }
             self.prepare_blend(pos);
@@ -2495,6 +2620,48 @@ impl Engine {
                 return;
             }
             let finished = player.is_finished();
+            // Stall watchdog: playing, but the position has not moved.
+            // A seek also moves the position, so it resets the timer; a
+            // pause stops the clock entirely.
+            if stall_pos != Some(pos) {
+                if stall_pos.is_some() {
+                    stall_advanced = true;
+                }
+                stall_pos = Some(pos);
+                stall_since = Instant::now();
+                if stall_buffering {
+                    stall_buffering = false;
+                    self.state.audio_loading = false;
+                    self.publish();
+                }
+            }
+            if !finished {
+                match stall_action(
+                    self.state.playing,
+                    self.state.paused,
+                    self.state.audio_loading && !stall_buffering,
+                    self.state.mixing,
+                    stall_advanced,
+                    stall_since.elapsed(),
+                ) {
+                    StallAction::Recover => {
+                        self.recover_stream(
+                            pos,
+                            "Playback error: the stream stalled".into(),
+                        );
+                        return;
+                    }
+                    StallAction::Buffering if !stall_buffering => {
+                        stall_buffering = true;
+                        self.state.audio_loading = true;
+                        self.publish();
+                    }
+                    _ => {}
+                }
+                if self.state.paused || !self.state.playing {
+                    stall_since = Instant::now();
+                }
+            }
             if self.state.ab_repeat != AbRepeat::Off && player.stream_error().is_some() {
                 self.state.ab_repeat.clear();
                 self.state.ab_repeat_available = false;
@@ -2534,9 +2701,11 @@ impl Engine {
                             format!("Decode error: {error}")
                         }
                     };
-                    self.fail(error);
-                    // Pressing play continues from here.
-                    self.pending_seek = Some(pos);
+                    // Retry the track at the failure position (a fresh
+                    // license/CDN attempt, resuming by Range inside the
+                    // download), then auto-skip, both capped by the shared
+                    // stream-failure budget.
+                    self.recover_stream(pos, error);
                     return;
                 }
                 // Repeat-one restarts in place.
@@ -2892,6 +3061,22 @@ mod tests {
         assert_eq!(q.context_tracks.len(), 1);
         assert!(q.shuffle && !q.auto_advance);
         assert_eq!(q.repeat, RepeatMode::Track);
+    }
+
+    #[test]
+    fn stall_watchdog_only_fires_on_frozen_playback() {
+        let playing = |frozen| stall_action(true, false, false, false, true, frozen);
+        assert_eq!(playing(Duration::from_millis(500)), StallAction::None);
+        assert_eq!(playing(STALL_BUFFERING_AFTER), StallAction::Buffering);
+        assert_eq!(playing(STALL_RECOVER_AFTER), StallAction::Recover);
+        assert_eq!(playing(Duration::from_secs(60)), StallAction::Recover);
+        // Paused, loading, mixing, not playing, or never advanced: no stall.
+        let frozen = Duration::from_secs(60);
+        assert_eq!(stall_action(true, true, false, false, true, frozen), StallAction::None);
+        assert_eq!(stall_action(true, false, true, false, true, frozen), StallAction::None);
+        assert_eq!(stall_action(true, false, false, true, true, frozen), StallAction::None);
+        assert_eq!(stall_action(false, false, false, false, true, frozen), StallAction::None);
+        assert_eq!(stall_action(true, false, false, false, false, frozen), StallAction::None);
     }
 
     #[test]

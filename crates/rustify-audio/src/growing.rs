@@ -7,7 +7,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use symphonia::core::io::MediaSource;
 
 /// Data a reader waits for before it starts, so the first packets decode
@@ -16,6 +16,10 @@ pub const START_BYTES: u64 = 64 * 1024;
 /// Data a reader waits for after it ran dry, so playback does not stutter on
 /// every arriving chunk.
 const REFILL_BYTES: u64 = 192 * 1024;
+/// Longest a reader waits without any new bytes arriving before it gives
+/// up. The writer's per-read network timeout should fire first; this is the
+/// backstop so a dead writer can never park a decoder thread forever.
+const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Status {
@@ -88,6 +92,13 @@ impl GrowingAudio {
     /// Stops readers once they have used up what already arrived.
     pub fn fail(&self, message: impl Into<String>) {
         self.settle(Status::Failed(message.into()));
+    }
+
+    /// Wakes readers blocked waiting for more data because the download
+    /// was cancelled. Without this a cancelled writer leaves decoder
+    /// threads parked on the condvar for good.
+    pub fn cancel(&self) {
+        self.settle(Status::Failed("download cancelled".into()));
     }
 
     fn settle(&self, status: Status) {
@@ -173,10 +184,31 @@ impl GrowingAudio {
         let mut state = self.state();
         if at >= state.len && state.status == Status::Running {
             let enough = at.saturating_add(if at == 0 { START_BYTES } else { REFILL_BYTES });
-            state = self
-                .changed
-                .wait_while(state, |s| s.status == Status::Running && s.len < enough)
-                .unwrap_or_else(|e| e.into_inner());
+            // Wait for the refill target, but only while bytes keep
+            // arriving: no progress for NO_PROGRESS_TIMEOUT means the
+            // writer is dead or the connection is half-open, and the
+            // reader errors out so the player can retry or skip instead
+            // of freezing mid-track.
+            let mut seen_len = state.len;
+            let mut last_progress = Instant::now();
+            while state.status == Status::Running && state.len < enough {
+                let (next, _) = self
+                    .changed
+                    .wait_timeout(state, Duration::from_secs(1))
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+                if state.len != seen_len {
+                    seen_len = state.len;
+                    last_progress = Instant::now();
+                } else if state.status == Status::Running
+                    && last_progress.elapsed() >= NO_PROGRESS_TIMEOUT
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "audio download stalled",
+                    ));
+                }
+            }
         }
         let ready = state.len.saturating_sub(at);
         if ready == 0 {
@@ -342,6 +374,20 @@ mod tests {
         assert!(!audio.is_complete());
         let err = waiting.join().unwrap().unwrap_err();
         assert_eq!(err.to_string(), "connection lost");
+    }
+
+    #[test]
+    fn cancel_wakes_a_waiting_reader() {
+        let audio = GrowingAudio::in_memory();
+        audio.push(&[1; 10]).unwrap();
+        let mut reader = GrowingReader::new(&audio);
+        let mut buf = [0; 64];
+        assert_eq!(reader.read(&mut buf).unwrap(), 10);
+        let waiting = std::thread::spawn(move || reader.read(&mut [0; 8]));
+        std::thread::sleep(Duration::from_millis(20));
+        audio.cancel();
+        let err = waiting.join().unwrap().unwrap_err();
+        assert_eq!(err.to_string(), "download cancelled");
     }
 
     #[test]

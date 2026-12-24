@@ -365,13 +365,19 @@ impl SpClient {
         (until > now).then(|| until - now)
     }
 
-    fn license_rate_limited(&self) -> SpotifyError {
+    fn license_rate_limited(&self, retry_after: Option<Duration>) -> SpotifyError {
+        // Honour the server's wait when it sent one, with the historical
+        // one-minute floor for this endpoint.
+        let wait = retry_after
+            .unwrap_or_default()
+            .max(Duration::from_secs(60))
+            .min(crate::retry::MAX_RETRY_AFTER);
         if let Ok(mut guard) = shared_license_cooldown().lock() {
-            *guard = Some(Instant::now() + Duration::from_secs(60));
+            *guard = Some(Instant::now() + wait);
         }
-        SpotifyError::Status {
-            status: 429,
-            body: "PlayPlay license endpoint rate-limited this session; try again in a minute".into(),
+        SpotifyError::RateLimited {
+            retry_after: Some(wait),
+            body: "PlayPlay license endpoint rate-limited this session".into(),
         }
     }
 
@@ -653,10 +659,23 @@ impl SpClient {
     ) -> Result<(), SpotifyError> {
         const RETRIES: usize = 3;
         let mut offset = 0u64;
-        let mut last = None;
+        let mut expected: Option<u64> = None;
+        let mut last: Option<SpotifyError> = None;
         for (i, url) in urls.iter().cycle().take(urls.len() + RETRIES).enumerate() {
-            if i >= urls.len() {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+            if i > 0 {
+                // Back off between attempts instead of hammering every CDN
+                // address at once; a 429's Retry-After is honoured up to a
+                // point, past which the caller gets the rate-limit error
+                // rather than a download parked for minutes.
+                let wait = crate::retry::backoff_delay(
+                    i as u32 - 1,
+                    last.as_ref().and_then(|e| e.retry_after()),
+                    crate::retry::jitter_ms(),
+                );
+                if wait > Duration::from_secs(30) {
+                    break;
+                }
+                tokio::time::sleep(wait).await;
             }
             let mut resp = match self.api.open_public(url, offset).await {
                 Ok(resp) => resp,
@@ -665,6 +684,9 @@ impl SpClient {
                     continue;
                 }
             };
+            if expected.is_none() {
+                expected = resp.content_length().map(|len| offset + len);
+            }
             loop {
                 match resp.chunk().await {
                     Ok(Some(data)) => {
@@ -675,6 +697,17 @@ impl SpClient {
                         }
                     }
                     Ok(None) => {
+                        // A body that ends before its announced length is a
+                        // dropped connection, not the end of the track:
+                        // resume from the offset instead of feeding the
+                        // decryptor a truncated file.
+                        if expected.is_some_and(|total| offset < total) {
+                            last = Some(SpotifyError::Io(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "CDN download ended early",
+                            )));
+                            break;
+                        }
                         let _ = out.send(Chunk::End);
                         return Ok(());
                     }
@@ -902,7 +935,7 @@ impl SpClient {
         for uri in self.alternative_tracks(track_uri).await.unwrap_or_default() {
             match self.fetch_release(&uri).await {
                 Ok(audio) => return Ok(audio),
-                Err(e @ SpotifyError::Status { status: 429, .. }) => return Err(e),
+                Err(e) if e.is_rate_limited() => return Err(e),
                 Err(_) => {}
             }
         }
@@ -914,12 +947,9 @@ impl SpClient {
         track_uri: &str,
     ) -> Result<(u32, Vec<u8>), SpotifyError> {
         if let Some(remaining) = self.license_cooldown_remaining() {
-            return Err(SpotifyError::Status {
-                status: 429,
-                body: format!(
-                    "PlayPlay license rate-limited; retry in {}s",
-                    remaining.as_secs().max(1)
-                ),
+            return Err(SpotifyError::RateLimited {
+                retry_after: Some(remaining),
+                body: "PlayPlay license rate-limited".into(),
             });
         }
         crate::playplay::preload();
@@ -955,12 +985,9 @@ impl SpClient {
                         break;
                     }
                     Err(e) => {
-                        let status = match &e {
-                            SpotifyError::Status { status, .. } => *status,
-                            _ => 0,
-                        };
+                        let status = e.status_code().unwrap_or(0);
                         if status == 429 {
-                            return Err(self.license_rate_limited());
+                            return Err(self.license_rate_limited(e.retry_after()));
                         }
                         if status == 403 {
                             refused.push(candidate.format);
@@ -1084,7 +1111,7 @@ impl SpClient {
                 .await
             {
                 Ok(audio) => return Ok(audio),
-                Err(e @ SpotifyError::Status { status: 429, .. }) => return Err(e),
+                Err(e) if e.is_rate_limited() => return Err(e),
                 Err(_) => {}
             }
         }
@@ -1100,12 +1127,9 @@ impl SpClient {
         quality: AudioQuality,
     ) -> Result<(u32, Arc<GrowingAudio>), SpotifyError> {
         if let Some(remaining) = self.license_cooldown_remaining() {
-            return Err(SpotifyError::Status {
-                status: 429,
-                body: format!(
-                    "PlayPlay license rate-limited; retry in {}s",
-                    remaining.as_secs().max(1)
-                ),
+            return Err(SpotifyError::RateLimited {
+                retry_after: Some(remaining),
+                body: "PlayPlay license rate-limited".into(),
             });
         }
         let memory_key = format!("{}|{cache_uri}", quality.cache_tag());
@@ -1192,8 +1216,8 @@ impl SpClient {
                         }
                         return Ok((format, audio));
                     }
-                    Err(SpotifyError::Status { status: 429, .. }) => {
-                        return Err(self.license_rate_limited())
+                    Err(e) if e.is_rate_limited() => {
+                        return Err(self.license_rate_limited(e.retry_after()))
                     }
                     // An expired Client-Token is refused for every format. Get a
                     // fresh one and ask again once.
